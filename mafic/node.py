@@ -187,12 +187,16 @@ class Node(Generic[ClientT]):
         The shard IDs that the node can be used in.
         This is used to determine when to use this node.
     resuming_session_id:
-        The session ID to use when resuming the node.
-        If not provided, the node will not resume.
+        The initial session ID to offer when resuming the node.
+        If not provided, the first connection starts a new session.
 
-        This should be stored from :func:`~mafic.on_node_ready` with :attr:`session_id`
-        to resume the session and gain control of the players. If the node is not
-        resuming, players will be destroyed if Lavalink loses connection to us.
+        A node remembers the session ID that Lavalink last accepted and offers it
+        on later reconnects, so a saved ID is only needed to take over a session
+        that another process or an earlier node instance owned. Lavalink starts
+        a new session for an ID it no longer holds; an unknown or expired ID is
+        not rejected during the websocket handshake. If a reconnect is not
+        resumed, the local players are destroyed because Lavalink no longer
+        knows them. :attr:`resumed` reports which of the two happened.
 
         .. versionadded:: 2.2
 
@@ -220,6 +224,7 @@ class Node(Generic[ClientT]):
         "_heartbeat",
         "_host",
         "_http_timeout",
+        "_initial_session_id",
         "_label",
         "_msg_tasks",
         "_owns_session",
@@ -231,7 +236,7 @@ class Node(Generic[ClientT]):
         "_transport_lock",
         "_ready",
         "_rest_uri",
-        "_resuming_session_id",
+        "_resumed",
         "_session_id",
         "_stats",
         "_version",
@@ -283,7 +288,7 @@ class Node(Generic[ClientT]):
         )
         self._ws_uri = yarl.URL.build(scheme=f"ws{'s'*secure}", host=host, port=port)
         self._resume_key = resume_key or f"{host}:{port}:{label}"
-        self._resuming_session_id: str = resuming_session_id or ""
+        self._initial_session_id = resuming_session_id or ""
 
         self._ws: ClientWebSocketResponse | None = None
         self._ws_task: Task[None] | None = None
@@ -295,6 +300,7 @@ class Node(Generic[ClientT]):
 
         self._stats: NodeStats | None = None
         self._session_id: str | None = None
+        self._resumed: bool | None = None
 
         self._msg_tasks: set[Task[None]] = set()
         self._connect_task: Task[None] | None = None
@@ -442,13 +448,38 @@ class Node(Generic[ClientT]):
 
     @property
     def session_id(self) -> str | None:
-        """The session ID of the node.
+        """The last session ID received from Lavalink.
 
-        This is ``None`` if the node is not connected.
+        This is ``None`` until Lavalink sends the first ready message.
+        The node retains the ID across disconnects and offers it when it
+        reconnects to Lavalink v4.
 
         .. versionadded:: 2.2
         """
         return self._session_id
+
+    @property
+    def resumed(self) -> bool | None:
+        """Whether the current connection continued an earlier Lavalink session.
+
+        ``True`` when Lavalink accepted the reconnect with the session ID that
+        was offered and continued that remote session. ``False`` when Lavalink
+        created a new session instead; local players that the new session does
+        not know are removed by :meth:`sync_players`.
+
+        This is the server's session outcome, not the state of individual
+        players. A resumed session can still have lost players while the node
+        was away, and its playback continues from whatever position the server
+        reports. It is not a claim that audio stayed uninterrupted.
+
+        ``None`` while the node is not available. That includes the time before
+        the ready outcome of a connection is published and the time after that
+        connection is lost. The value describes the current connection only and
+        is never carried over to the next one.
+        """
+        if not self._available:
+            return None
+        return self._resumed
 
     @property
     def version(self) -> int:
@@ -748,15 +779,17 @@ class Node(Generic[ClientT]):
             "Client-Name": f"Mafic/{__import__('mafic').__version__}",
         }
 
-        # V4 uses session ID resuming
-        if version == 3:
-            headers["Resume-Key"] = self._resume_key
-        else:
-            headers["Session-Id"] = self._resuming_session_id
-
         backoff = backoff or ExponentialBackoff()
         try:
             while True:
+                if version == 3:
+                    headers["Resume-Key"] = self._resume_key
+                else:
+                    # A ready message can replace the session ID during this loop.
+                    session_id = self._session_id
+                    if session_id is None:
+                        session_id = self._initial_session_id
+                    headers["Session-Id"] = session_id
                 try:
                     await self._connect_to_websocket(headers=headers, session=session)
                 except Exception as error:
@@ -815,10 +848,11 @@ class Node(Generic[ClientT]):
         await self.sync_players(player_cls=player_cls)
 
     def _mark_unavailable(self) -> None:
-        """Clear availability and readiness before listeners are notified."""
+        """Clear availability, readiness and the ready outcome before listeners."""
         self._available = False
         self._ready.clear()
         self._event_queue.clear()
+        self._resumed = None
 
     def _cancel_transport_tasks(self) -> set[Task[None]]:
         """Cancel current listener and message work without awaiting it.
@@ -1122,6 +1156,9 @@ class Node(Generic[ClientT]):
                     )
                 await self.configure_resuming()
 
+            # Publish the outcome together with readiness. A handshake that is
+            # cancelled or replaced before this point leaves no stale outcome.
+            self._resumed = resumed
             self._ready.set()
         else:
             # Of course pyright considers this to be `Never`, so this is to keep types.

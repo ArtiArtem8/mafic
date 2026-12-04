@@ -221,13 +221,15 @@ class NodePool(Generic[ClientT]):
             The shard IDs that the node can be used in.
             This is used to determine when to use this node.
         resuming_session_id:
-            The session ID to use when resuming the node.
-            If not provided, the node will not resume.
+            The initial session ID to offer when resuming the node.
+            If not provided, the first connection starts a new session.
 
-            This should be stored from :func:`~mafic.on_node_ready` with
-            :attr:`session_id` to resume the session and gain control of the players.
-            If the node is not resuming, players will be destroyed if Lavalink loses
-            connection to us.
+            A node remembers the session ID that Lavalink last accepted and offers
+            it on later reconnects, so a saved ID is only needed to take over a
+            session that another process or an earlier node instance owned. If a
+            reconnect is not resumed, the local players are destroyed because
+            Lavalink no longer knows them. :attr:`Node.resumed` reports which of
+            the two happened.
 
             .. versionadded:: 2.2
         player_cls:

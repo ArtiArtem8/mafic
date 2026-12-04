@@ -5,6 +5,16 @@ Changes in `maintained/lavalink-v4` since upstream
 Dates follow Git history. Related code, test and documentation commits are grouped
 into one entry, with links to the original changes.
 
+## December 4, 2026
+
+- Reuse the last Lavalink v4 session ID on every WebSocket attempt, including
+  retries within `connect()`
+  - Use the configured `resuming_session_id` until the first `ready`
+  - Keep `Node.session_id` across disconnects
+- Added `Node.resumed` to report a resumed (`True`) or new (`False`) session
+  after player synchronization, or `None` while the node is unavailable
+- Added regression tests for session resumption, expired sessions and retries
+
 ## November 6, 2026
 
 - `NodePool.remove_node()` rejects nodes belonging to another client

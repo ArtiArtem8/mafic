@@ -20,6 +20,9 @@ from mafic.errors import NodeAlreadyConnected, NodePoolAlreadyBound, NodeQuiesce
 from mafic.node import Node
 from mafic.player import Player
 from mafic.pool import NodePool, pool_for
+from mafic.track import Track
+
+from .test_track import track_payload
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -35,6 +38,16 @@ class NodeLifecycleTests(IsolatedAsyncioTestCase):
         self.send_ready = True
         self.hold_players = False
         self.hold_delete = False
+        self.hold_first_configure = False
+        self.configure_calls = 0
+        self.session_players: dict[str, list[dict[str, str]]] = {}
+        self.expired_sessions: set[str] = set()
+        self.resume_headers: list[str | None] = []
+        self.pending_events: list[dict[str, object]] = []
+        self.deleted_players: list[int] = []
+        self.track_ended = asyncio.Event()
+        self.configure_started = asyncio.Event()
+        self.release_configure = asyncio.Event()
         self.players_requested = asyncio.Event()
         self.release_players = asyncio.Event()
         self.delete_started = asyncio.Event()
@@ -67,26 +80,37 @@ class NodeLifecycleTests(IsolatedAsyncioTestCase):
         self.client.wait_until_ready = AsyncMock()
 
         def dispatch(event: str, _: Node[Client]) -> None:
-            self.events.put_nowait(event)
+            if event in ("node_ready", "node_unavailable"):
+                self.events.put_nowait(event)
+            elif event == "track_end":
+                self.track_ended.set()
 
         self.client.dispatch.side_effect = dispatch
-        self.node = Node(
-            host=self.server.host,
-            port=cast("int", self.server.make_url("/").port),
-            label="test",
-            password="test-password",  # noqa: S106
-            client=cast("Client", self.client),
-            timeout=1,
-        )
+        self.node = self.make_node(label="test")
         self.sleep_patch = patch("mafic.node.sleep", side_effect=self.retry_sleep)
         self.sleep_patch.start()
         self.addCleanup(self.sleep_patch.stop)
+
+    def make_node(
+        self, *, label: str, resuming_session_id: str | None = None
+    ) -> Node[Client]:
+        """Create a node for the fixture server."""
+        return Node(
+            host=self.server.host,
+            port=cast("int", self.server.make_url("/").port),
+            label=label,
+            password="test-password",  # noqa: S106
+            client=cast("Client", self.client),
+            timeout=1,
+            resuming_session_id=resuming_session_id,
+        )
 
     async def asyncTearDown(self) -> None:
         """Ensure a failed test cannot leave reconnect tasks or sockets running."""
         self.release_players.set()
         self.release_delete.set()
         self.release_hang.set()
+        self.release_configure.set()
         await self.node.close()
         await self.server.close()
 
@@ -95,20 +119,33 @@ class NodeLifecycleTests(IsolatedAsyncioTestCase):
         return web.Response(text="4.2.2")
 
     async def websocket(self, request: web.Request) -> web.WebSocketResponse:
-        """Create a fresh server session, or simulate a server still restarting."""
+        """Resume the offered session, or create a new one, without credentials."""
+        offered = request.headers.get("Session-Id")
+        self.resume_headers.append(offered)
         if not self.accept_connections:
             self.attempts.put_nowait(None)
             raise web.HTTPServiceUnavailable
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         self.sockets.append(ws)
-        session_id = f"session-{len(self.sockets)}"
-        self.sessions.add(session_id)
+        if (
+            offered is not None
+            and offered in self.sessions
+            and offered not in self.expired_sessions
+        ):
+            session_id = offered
+            resumed = True
+        else:
+            session_id = f"session-{len(self.sockets)}"
+            self.sessions.add(session_id)
+            resumed = False
         self.attempts.put_nowait(None)
         if self.send_ready:
             await ws.send_json(
-                {"op": "ready", "resumed": False, "sessionId": session_id}
+                {"op": "ready", "resumed": resumed, "sessionId": session_id}
             )
+            for payload in self.pending_events:
+                await ws.send_json(payload)
         async for _ in ws:
             pass
         return ws
@@ -117,21 +154,26 @@ class NodeLifecycleTests(IsolatedAsyncioTestCase):
         """Accept resuming configuration only for a live session."""
         if request.match_info["session"] not in self.sessions:
             raise web.HTTPNotFound(text="Session not found")
+        self.configure_calls += 1
+        self.configure_started.set()
+        if self.hold_first_configure and self.configure_calls == 1:
+            await self.release_configure.wait()
         return web.json_response({"resuming": True, "timeout": 60})
 
     async def players(self, request: web.Request) -> web.Response:
-        """Return no players after a simulated server restart."""
+        """Return the players the server still has for this session."""
         session_id = request.match_info["session"]
         self.player_sessions.append(session_id)
         self.players_requested.set()
         if self.hold_players:
             await self.release_players.wait()
-        if session_id not in self.sessions:
+        if session_id not in self.sessions or session_id in self.expired_sessions:
             raise web.HTTPNotFound(text="Session not found")
-        return web.json_response([])
+        return web.json_response(self.session_players.get(session_id, []))
 
-    async def delete_player(self, _request: web.Request) -> web.Response:
+    async def delete_player(self, request: web.Request) -> web.Response:
         """Hold a player destruction request until the test releases it."""
+        self.deleted_players.append(int(request.match_info["guild_id"]))
         self.delete_started.set()
         if self.hold_delete:
             await self.release_delete.wait()
@@ -1292,3 +1334,183 @@ class NodeLifecycleTests(IsolatedAsyncioTestCase):
 
         await node.close()
         self.assert_no_lifecycle_tasks(node)
+
+    def attach_player_with_playback(self, playback_id: str) -> Player[Client]:
+        """Attach a player that carries the given transport playback identity."""
+        player = self.attach_player()
+        payload = track_payload()
+        payload["userData"] = {"__mafic_playback_id": playback_id}
+        player._current = Track.from_data_with_info(payload)
+        player._last_track = player._current
+        return player
+
+    def assert_resume_outcome(
+        self, node: Node[Client], *, expected: bool | None
+    ) -> None:
+        """Assert the ready outcome published for the current connection."""
+        self.assertIs(node.resumed, expected)
+
+    async def test_reconnect_offers_the_accepted_session(self) -> None:
+        """A control-socket blink resumes the session that the server accepted."""
+        await self.node.connect()
+        await self.next_event("node_ready")
+        self.assertEqual(self.resume_headers, [""])
+        self.assertEqual(self.node.session_id, "session-1")
+        self.assert_resume_outcome(self.node, expected=False)
+
+        player = self.attach_player_with_playback("resumed-launch")
+        self.session_players["session-1"] = [{"guildId": "1"}]
+        await self.sockets[0].close()
+        await self.next_event("node_unavailable")
+        self.assertIsNone(self.node.resumed)
+
+        await self.allow_retry()
+        await self.next_event("node_ready")
+
+        self.assertEqual(self.resume_headers, ["", "session-1"])
+        self.assert_resume_outcome(self.node, expected=True)
+        self.assertEqual(self.node.session_id, "session-1")
+        self.assertIs(self.node.get_player(1), player)
+        self.assertEqual(self.deleted_players, [])
+
+    async def test_failed_resume_tracks_the_new_session(self) -> None:
+        """An expired session is replaced and becomes the next candidate."""
+        await self.node.connect()
+        await self.next_event("node_ready")
+        self.attach_player()
+        self.expired_sessions.add("session-1")
+
+        await self.sockets[0].close()
+        await self.next_event("node_unavailable")
+        await self.allow_retry()
+        await self.next_event("node_ready")
+
+        self.assertEqual(self.resume_headers, ["", "session-1"])
+        self.assert_resume_outcome(self.node, expected=False)
+        self.assertEqual(self.node.session_id, "session-2")
+        self.assertEqual(self.deleted_players, [1])
+        self.assertIsNone(self.node.get_player(1))
+
+        await self.sockets[1].close()
+        await self.next_event("node_unavailable")
+        await self.allow_retry()
+        await self.next_event("node_ready")
+
+        self.assertEqual(self.resume_headers, ["", "session-1", "session-2"])
+        self.assert_resume_outcome(self.node, expected=True)
+
+    async def test_explicit_resume_id_is_offered_on_the_first_connection(
+        self,
+    ) -> None:
+        """A saved session ID is used before this node has seen any ready."""
+        self.sessions.add("restored-session")
+        node = self.make_node(label="restored", resuming_session_id="restored-session")
+        try:
+            await node.connect()
+
+            self.assertEqual(self.resume_headers, ["restored-session"])
+            self.assertTrue(node.available)
+            self.assert_resume_outcome(node, expected=True)
+            self.assertEqual(node.session_id, "restored-session")
+        finally:
+            await node.close()
+
+    async def test_resume_id_is_retained_after_a_handshake_failure(self) -> None:
+        """A transient HTTP failure leaves the initial resume candidate intact."""
+        self.sessions.add("restored-session")
+        self.accept_connections = False
+        node = self.make_node(label="retry", resuming_session_id="restored-session")
+        self.addAsyncCleanup(node.close)
+
+        connect = asyncio.create_task(node.connect())
+        try:
+            await asyncio.wait_for(self.retries.get(), 2)
+            self.assertEqual(self.resume_headers, ["restored-session"])
+            self.accept_connections = True
+            self.retry_permits.put_nowait(None)
+            await asyncio.wait_for(connect, 2)
+        finally:
+            connect.cancel()
+            await asyncio.gather(connect, return_exceptions=True)
+
+        await self.next_event("node_ready")
+        self.assertEqual(self.resume_headers, ["restored-session", "restored-session"])
+        self.assert_resume_outcome(node, expected=True)
+
+    async def test_retry_after_accepted_ready_offers_the_new_session(self) -> None:
+        """An accepted ready that never publishes steers the retry to its session.
+
+        The offered ID starts an expired session, so the first ready creates a
+        new session and starts its resuming configuration. That socket dies
+        before the node becomes available. The retry in the same ``connect``
+        call must offer the session the first ready produced, not the expired
+        ID that started the call.
+        """
+        self.sessions.add("expired-session")
+        self.expired_sessions.add("expired-session")
+        self.hold_first_configure = True
+        node = self.make_node(label="retry", resuming_session_id="expired-session")
+        try:
+            connect = asyncio.create_task(node.connect())
+            try:
+                await asyncio.wait_for(self.configure_started.wait(), 2)
+                # The retry must belong to this connect call, not a separate
+                # reconnect task started by the listener.
+                connect_owner = node._connect_task
+                self.assertIsNotNone(connect_owner)
+                await self.sockets[0].close()
+                await asyncio.wait_for(self.retries.get(), 2)
+                self.assertIs(node._connect_task, connect_owner)
+                self.retry_permits.put_nowait(None)
+                await asyncio.wait_for(connect, 2)
+            finally:
+                connect.cancel()
+                await asyncio.gather(connect, return_exceptions=True)
+
+            self.assertEqual(self.resume_headers, ["expired-session", "session-1"])
+            self.assertTrue(node.available)
+            self.assertEqual(node.session_id, "session-1")
+            self.assert_resume_outcome(node, expected=True)
+        finally:
+            await node.close()
+
+    async def test_track_end_after_resume_is_applied_after_sync(self) -> None:
+        """A track end sent with the resumed ready reaches the same player."""
+        await self.node.connect()
+        await self.next_event("node_ready")
+
+        player = self.attach_player_with_playback("resumed-launch")
+        self.session_players["session-1"] = [{"guildId": "1"}]
+        payload = track_payload()
+        payload["userData"] = {"__mafic_playback_id": "resumed-launch"}
+        self.pending_events.append(
+            {
+                "op": "event",
+                "type": "TrackEndEvent",
+                "guildId": "1",
+                "track": payload,
+                "reason": "finished",
+            }
+        )
+
+        await self.sockets[0].close()
+        await self.next_event("node_unavailable")
+        await self.allow_retry()
+        await self.next_event("node_ready")
+        await asyncio.wait_for(self.track_ended.wait(), 2)
+
+        self.assert_resume_outcome(self.node, expected=True)
+        self.assertIs(self.node.get_player(1), player)
+        self.assertIsNone(player.current)
+        self.assertEqual(self.deleted_players, [])
+
+    async def test_resume_outcome_is_cleared_by_planned_close(self) -> None:
+        """A closed node reports no ready outcome for a connection it lost."""
+        await self.node.connect()
+        await self.next_event("node_ready")
+        self.assert_resume_outcome(self.node, expected=False)
+
+        await self.node.close()
+
+        self.assertIsNone(self.node.resumed)
+        self.assertFalse(self.node.available)
