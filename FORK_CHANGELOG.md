@@ -7,6 +7,8 @@ into one entry, with links to the original changes.
 
 ## December 4, 2026
 
+[Changes](https://github.com/ArtiArtem8/mafic/compare/ec4f074...d2cf371)
+
 - Reuse the last Lavalink v4 session ID on every WebSocket attempt, including
   retries within `connect()`
   - Use the configured `resuming_session_id` until the first `ready`
@@ -16,6 +18,8 @@ into one entry, with links to the original changes.
 - Added regression tests for session resumption, expired sessions and retries
 
 ## November 6, 2026
+
+[Changes](https://github.com/ArtiArtem8/mafic/compare/b70bb4c...ec4f074)
 
 - `NodePool.remove_node()` rejects nodes belonging to another client
 - `NodePool.close()` waits for all nodes even after caller cancellation; if a
@@ -44,6 +48,8 @@ into one entry, with links to the original changes.
 - Use one timeout for the Discord join request and readiness wait
 
 ## November 3, 2026
+
+[Changes](https://github.com/ArtiArtem8/mafic/compare/089d409...b70bb4c)
 
 - Added `Node.quiesce()` for a planned stop of the node transport that keeps
   the HTTP API usable for transfers and deletes; a quiesced node refuses
